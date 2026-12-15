@@ -310,7 +310,7 @@ class FileTransferController extends ChangeNotifier {
         jsonEncode({'type': 'eof', 'id': transferId, 'sha256': sha}),
       );
       final completed = await completion.future.timeout(
-        const Duration(seconds: 90),
+        const Duration(minutes: 5),
         onTimeout: () => false,
       );
       if (!completed) {

@@ -47,7 +47,7 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   late final SignalingService _signaling;
   late final WebRtcService _webrtc;
   late final FileTransferController _fileTransfers;
@@ -83,11 +83,13 @@ class _HomeScreenState extends State<HomeScreen> {
   final Map<String, String> _connectionRoutes = {};
   final Set<String> _knownCompletedTransfers = {};
   String? _activePeerId;
+  String? _pairedPeerId;
   bool _transferSheetOpen = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _onlineSignalingUrl = AppConfig.signalingUrl;
     _signaling = SignalingService()..joinPin(_ownPin);
     _webrtc = WebRtcService(_signaling);
@@ -241,6 +243,17 @@ class _HomeScreenState extends State<HomeScreen> {
               });
             }
             unawaited(_connectToPinPeer(target));
+          } else if (_pairedPeerId != null && !_hasActiveConnection) {
+            final pairedTarget =
+                pinRoomPeers.where((p) => p.id == _pairedPeerId).firstOrNull ??
+                (pinRoomPeers.length == 1 ? pinRoomPeers.first : null);
+            if (pairedTarget != null) {
+              if (_webrtc.isOpen(pairedTarget.id)) {
+                _setActiveConnectedPeer(pairedTarget.id);
+              } else {
+                unawaited(_connectToPinPeer(pairedTarget));
+              }
+            }
           }
         }
       }),
@@ -253,6 +266,7 @@ class _HomeScreenState extends State<HomeScreen> {
           if (event.isOpen) {
             _connectedPeerIds.add(event.peerId);
             _activePeerId ??= event.peerId;
+            _pairedPeerId ??= event.peerId;
             if (_connectingPin != null) {
               _connectingPin = null;
               _connectingPeer = null;
@@ -278,6 +292,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
     _subs.add(
       _webrtc.disconnects.listen((peerId) {
+        if (_pairedPeerId == peerId) _pairedPeerId = null;
         _fileTransfers.onPeerDisconnected(peerId);
         _changePin(showMessage: false);
       }),
@@ -285,7 +300,45 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _onAppResumed();
+    }
+  }
+
+  void _onAppResumed() {
+    if (!mounted) return;
+    if (!_signaling.isConnected && _status != SignalingStatus.connecting) {
+      unawaited(_signaling.connect());
+    }
+    _tryRestorePairedConnection();
+  }
+
+  void _tryRestorePairedConnection() {
+    final pairedId = _pairedPeerId;
+    if (!mounted ||
+        pairedId == null ||
+        _hasActiveConnection ||
+        _connectingPin != null) {
+      return;
+    }
+    if (_webrtc.isOpen(pairedId)) {
+      _setActiveConnectedPeer(pairedId);
+      return;
+    }
+    if (_signaling.isConnected && _pinPeers.isNotEmpty) {
+      final target =
+          _pinPeers[pairedId] ??
+          (_pinPeers.length == 1 ? _pinPeers.values.first : null);
+      if (target != null) {
+        unawaited(_connectToPinPeer(target));
+      }
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _connectingTimeoutTimer?.cancel();
     _connectingTimeoutTimer = null;
     for (final sub in _subs) {
@@ -477,7 +530,12 @@ class _HomeScreenState extends State<HomeScreen> {
         await _webrtc.connect(peer.id);
         await _webrtc.waitUntilOpen(peer.id);
       }
-      if (mounted) setState(() => _activePeerId = peer.id);
+      if (mounted) {
+        setState(() {
+          _activePeerId = peer.id;
+          _pairedPeerId = peer.id;
+        });
+      }
     } catch (error) {
       await _webrtc.closeSession(peer.id);
       _snack(_connectionFailureMessage(peer.name));
@@ -691,6 +749,7 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       _connectedPeerIds.add(peerId);
       _activePeerId = peerId;
+      _pairedPeerId = peerId;
       _connectingPin = null;
       _connectingPeer = null;
       _connectingTimeoutTimer?.cancel();
@@ -710,6 +769,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _signaling.joinPin(nextPin);
     setState(() {
       _joinedPin = null;
+      _pairedPeerId = null;
       _pinPeers.clear();
       _ownPin = nextPin;
     });
@@ -836,6 +896,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _disconnectActivePeer() async {
     final peerId = _activePeerId;
     if (peerId == null) return;
+    _pairedPeerId = null;
     _fileTransfers.onPeerDisconnected(peerId);
     await _webrtc.disconnectPeer(peerId);
     if (!mounted) return;

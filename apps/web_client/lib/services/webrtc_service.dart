@@ -258,17 +258,27 @@ class WebRtcService {
     session.channel = channel;
 
     channel.onDataChannelState = (state) {
+      if (state == RTCDataChannelState.RTCDataChannelClosed) {
+        AppLogService.instance.warn(
+          'DataChannel ປິດແລ້ວ (${session.peerId})',
+          tag: 'WebRTC',
+        );
+        if (identical(_sessions[session.peerId], session) &&
+            identical(session.channel, channel)) {
+          if (!session.failureCompleter.isCompleted) {
+            session.failureCompleter.complete('DataChannel closed');
+          }
+          unawaited(session.pc.close());
+          _teardown(session.peerId);
+        }
+        return;
+      }
       if (!_stateController.isClosed) {
         _stateController.add(PeerChannelState(session.peerId, state));
       }
       if (state == RTCDataChannelState.RTCDataChannelOpen) {
         AppLogService.instance.success(
           'DataChannel ເປີດສຳເລັດ ພ້ອມໂອນໄຟລ໌ (${session.peerId})',
-          tag: 'WebRTC',
-        );
-      } else if (state == RTCDataChannelState.RTCDataChannelClosed) {
-        AppLogService.instance.warn(
-          'DataChannel ປິດແລ້ວ (${session.peerId})',
           tag: 'WebRTC',
         );
       }
@@ -488,7 +498,8 @@ class WebRtcService {
   }
 
   void _teardown(String peerId) {
-    _sessions.remove(peerId);
+    final removed = _sessions.remove(peerId);
+    if (removed == null) return;
     if (!_routeController.isClosed) {
       _routeController.add(PeerRouteState(peerId, 'unknown'));
     }

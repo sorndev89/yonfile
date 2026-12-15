@@ -65,7 +65,11 @@ class _IoIncomingFileSink implements IncomingFileSink {
         suggestedName: file.uri.pathSegments.last,
       );
       if (location == null) throw StateError('Save was cancelled');
-      await file.copy(location.path);
+      try {
+        await file.rename(location.path);
+      } on FileSystemException {
+        await file.copy(location.path);
+      }
       if (await directory.exists()) await directory.delete(recursive: true);
     }
   }

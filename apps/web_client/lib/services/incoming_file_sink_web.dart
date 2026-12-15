@@ -1,5 +1,8 @@
+import 'dart:async';
 import 'dart:js_interop';
 import 'dart:js_interop_unsafe';
+import 'dart:math' as math;
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:web/web.dart' as web;
@@ -80,13 +83,45 @@ Future<IncomingFileSink> createIncomingFileSink(String fileName) async {
       );
       // Otherwise fall back to in-memory Blob
     }
-  } else {
+  }
+  final opfsSink = await _tryCreateOpfsSink(fileName);
+  if (opfsSink != null) return opfsSink;
+
+  AppLogService.instance.info(
+    'Browser ບໍ່ຮອງຮັບ Disk stream (showSaveFilePicker / OPFS), ໃຊ້ in-memory Blob ສຳລັບ $fileName',
+    tag: 'Storage',
+  );
+  return _BlobIncomingFileSink(fileName);
+}
+
+Future<IncomingFileSink?> _tryCreateOpfsSink(String fileName) async {
+  try {
+    final root = await web.window.navigator.storage.getDirectory().toDart;
+    final tempName =
+        'yonfile_${DateTime.now().microsecondsSinceEpoch}_${math.Random().nextInt(1 << 20)}';
+    final handle = await root
+        .getFileHandle(tempName, web.FileSystemGetFileOptions(create: true))
+        .toDart;
+    try {
+      final writer = await handle.createWritable().toDart;
+      AppLogService.instance.info(
+        'ໃຊ້ OPFS disk stream ສຳລັບ $fileName',
+        tag: 'Storage',
+      );
+      return _OpfsIncomingFileSink(root, handle, tempName, fileName, writer);
+    } catch (e) {
+      try {
+        await root.removeEntry(tempName).toDart;
+      } catch (_) {}
+      rethrow;
+    }
+  } catch (e) {
     AppLogService.instance.info(
-      'Browser ບໍ່ຮອງຮັບ showSaveFilePicker, ໃຊ້ in-memory Blob ສຳລັບ $fileName',
+      'OPFS ບໍ່ພ້ອມໃຊ້ງານ ($e), ປ່ຽນໄປໃຊ້ in-memory Blob',
       tag: 'Storage',
     );
+    return null;
   }
-  return _BlobIncomingFileSink(fileName);
 }
 
 /// ເລືອກໂຟນເດີປາຍທາງພຽງຄັ້ງດຽວ ແລ້ວຂຽນທຸກໄຟລ໌ໃນ batch ລົງໂຟນເດີນັ້ນ.
@@ -152,14 +187,94 @@ class _DirectoryBatchSinkFactory implements IncomingBatchSinkFactory {
   Future<void> dispose() async {}
 }
 
-/// ສຳລັບ browser ທີ່ບໍ່ຮອງຮັບ directory picker: ດາວໂຫຼດແຕ່ລະໄຟລ໌ອັດຕະໂນມັດ.
+/// ສຳລັບ browser ທີ່ບໍ່ຮອງຮັບ directory picker: ໃຊ້ OPFS ຫຼື Blob ດາວໂຫຼດອັດຕະໂນມັດ.
 class _BlobBatchSinkFactory implements IncomingBatchSinkFactory {
   @override
-  Future<IncomingFileSink> create(String fileName) async =>
-      _BlobIncomingFileSink(fileName);
+  Future<IncomingFileSink> create(String fileName) async {
+    final opfs = await _tryCreateOpfsSink(fileName);
+    return opfs ?? _BlobIncomingFileSink(fileName);
+  }
 
   @override
   Future<void> dispose() async {}
+}
+
+void _triggerBrowserDownload(web.Blob blob, String fileName, {VoidCallback? onCleanup}) {
+  final url = web.URL.createObjectURL(blob);
+  final anchor = web.document.createElement('a') as web.HTMLAnchorElement;
+  anchor.href = url;
+  anchor.download = fileName;
+  anchor.style.display = 'none';
+  web.document.body?.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  Future.delayed(const Duration(seconds: 60), () {
+    web.URL.revokeObjectURL(url);
+    onCleanup?.call();
+  });
+}
+
+class _OpfsIncomingFileSink implements IncomingFileSink {
+  _OpfsIncomingFileSink(
+    this.root,
+    this.handle,
+    this.tempName,
+    this.fileName,
+    this.writer,
+  );
+
+  final web.FileSystemDirectoryHandle root;
+  final web.FileSystemFileHandle handle;
+  final String tempName;
+  final String fileName;
+  final web.FileSystemWritableFileStream writer;
+  final _WebBufferedWriter _buffered = _WebBufferedWriter();
+  bool _closed = false;
+
+  @override
+  Future<void> write(List<int> bytes) async {
+    if (_closed) throw StateError('Incoming file is already closed');
+    await _buffered.write(writer, bytes);
+  }
+
+  @override
+  Future<void> flush() async {
+    if (!_closed) await _buffered.flush(writer);
+  }
+
+  @override
+  Future<void> finish() async {
+    if (_closed) return;
+    await _buffered.flush(writer);
+    await writer.close().toDart;
+    _closed = true;
+    final file = await handle.getFile().toDart;
+    AppLogService.instance.success(
+      'ດາວໂຫຼດໄຟລ໌ສຳເລັດ (OPFS): $fileName',
+      tag: 'Storage',
+    );
+    _triggerBrowserDownload(
+      file,
+      fileName,
+      onCleanup: () {
+        unawaited(root.removeEntry(tempName).toDart.then((_) {}, onError: (_) {}));
+      },
+    );
+  }
+
+  @override
+  Future<void> abort() async {
+    _buffered.clear();
+    if (!_closed) {
+      _closed = true;
+      try {
+        await writer.abort().toDart;
+      } catch (_) {}
+    }
+    try {
+      await root.removeEntry(tempName).toDart;
+    } catch (_) {}
+  }
 }
 
 class _BlobIncomingFileSink implements IncomingFileSink {
@@ -198,22 +313,12 @@ class _BlobIncomingFileSink implements IncomingFileSink {
     _closed = true;
     final parts = _chunks.map((c) => c.toJS).toList().toJS;
     final blob = web.Blob(parts);
-    final url = web.URL.createObjectURL(blob);
-    final anchor = web.document.createElement('a') as web.HTMLAnchorElement;
-    anchor.href = url;
-    anchor.download = fileName;
-    anchor.style.display = 'none';
-    web.document.body?.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
     _chunks.clear();
     AppLogService.instance.success(
       'ດາວໂຫຼດໄຟລ໌ສຳເລັດ (Blob): $fileName',
       tag: 'Storage',
     );
-    Future.delayed(const Duration(seconds: 60), () {
-      web.URL.revokeObjectURL(url);
-    });
+    _triggerBrowserDownload(blob, fileName);
   }
 
   @override
@@ -223,30 +328,59 @@ class _BlobIncomingFileSink implements IncomingFileSink {
   }
 }
 
+class _WebBufferedWriter {
+  static const int _flushThresholdBytes = 1024 * 1024;
+  final BytesBuilder _buffer = BytesBuilder(copy: false);
+
+  Future<void> write(
+    web.FileSystemWritableFileStream writer,
+    List<int> bytes,
+  ) async {
+    _buffer.add(bytes);
+    if (_buffer.length >= _flushThresholdBytes) {
+      await flush(writer);
+    }
+  }
+
+  Future<void> flush(web.FileSystemWritableFileStream writer) async {
+    if (_buffer.isEmpty) return;
+    final data = _buffer.takeBytes().toJS;
+    await writer.write(data).toDart;
+  }
+
+  void clear() {
+    _buffer.clear();
+  }
+}
+
 class _WebIncomingFileSink implements IncomingFileSink {
   _WebIncomingFileSink(this.writer);
   final web.FileSystemWritableFileStream writer;
+  final _WebBufferedWriter _buffered = _WebBufferedWriter();
   bool _closed = false;
 
   @override
   Future<void> write(List<int> bytes) async {
     if (_closed) throw StateError('Incoming file is already closed');
-    final data = (bytes is Uint8List ? bytes : Uint8List.fromList(bytes)).toJS;
-    await writer.write(data).toDart;
+    await _buffered.write(writer, bytes);
   }
 
   @override
-  Future<void> flush() async {}
+  Future<void> flush() async {
+    if (!_closed) await _buffered.flush(writer);
+  }
 
   @override
   Future<void> finish() async {
     if (_closed) return;
+    await _buffered.flush(writer);
     await writer.close().toDart;
     _closed = true;
   }
 
   @override
   Future<void> abort() async {
+    _buffered.clear();
     if (_closed) return;
     await writer.abort().toDart;
     _closed = true;

@@ -20,7 +20,7 @@ class AppConfig {
   static const int backpressurePollMs = 4;
 
   /// ຍົກເລີກ transfer ເມື່ອ buffer ບໍ່ຫຼຸດ ຫຼືຜູ້ຮັບບໍ່ໄດ້ຮັບຂໍ້ມູນ.
-  static const int transferStallTimeoutSeconds = 45;
+  static const int transferStallTimeoutSeconds = 60;
 
   /// ຂະໜາດໄຟລ໌ສູງສຸດຕໍ່ໄຟລ໌ ແລະ ຕໍ່ຮອບ (10 GB).
   static const int maxFileSizeBytes = 10 * 1024 * 1024 * 1024;
